@@ -1,0 +1,32 @@
+# Leak-a-Boo — experiment configuration (all paths relative to the repo root)
+seed: 42
+
+paths:
+  inp: data/L-TOWN.inp
+  out_dir: data/processed # generated datasets (not versioned)
+
+network:
+  n_zones: 5 # 5 zones -> baseline + 4 cumulative closures
+  partition_seed: 0 # Louvain seed (keeps the zones/valves fixed)
+
+campaign:
+  start_hour: 4 # campaign starts at 04:00 (daily minimum of L-Town demand)
+  step_minutes: 15 # one closure every 15 min
+  required_pressure: 20.0 # PDD required pressure (m)
+  demand_sigma: 0.1 # lognormal noise on each nodal base demand
+
+leak:
+  coef_min: 1.0e-4 # emitter coefficient, Q = C * p^0.5 (SI)
+  coef_max: 6.0e-4 # ~0.75 to ~4.5 L/s at Area A pressures
+  coef_sampling: loguniform # loguniform | uniform
+
+sensor_noise:
+  pressure_sigma: 0.1 # Gaussian noise on pressure sensors (m)
+  flow_rel_sigma: 0.01 # relative Gaussian noise on the inlet flow meter (1%)
+
+dataset:
+  n_campaigns: 10000
+  split: [0.70, 0.15, 0.15] # train / val / test
+  split_by: campaign # campaign: random | node: test leak nodes never seen in training
+  n_workers: 4 # parallel EPANET processes
+  out_file: campaigns.npz
