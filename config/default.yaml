@@ -1,0 +1,101 @@
+# Leak-a-Boo default configuration.
+# Every parameter used by the experiments is defined here.
+# Paths are relative to the repository root.
+
+paths:
+  out_dir: outputs            # everything generated goes here (gitignored)
+
+network:
+  inp_file: data/L-TOWN.inp   # nominal model, used for training and residuals
+  # Optional second model used as the "real" network in a robustness scenario
+  # (e.g. data/L-TOWN_v2_Real.inp). Leave null if not available.
+  true_inp_file: null
+  # Links to remove to isolate the DMA. "auto" removes all pumps and tanks and
+  # every valve that is the only connection to a part of the network without a
+  # reservoir. A list of link names can be given instead.
+  remove_links: auto
+  # Links through which water enters the DMA. "auto" uses the valves next to the
+  # reservoirs (PRV-1 and PRV-2 in L-Town).
+  inlet_links: auto
+  # BattLeDIM pressure sensors. Sensors outside the DMA are ignored.
+  sensors: [n1, n4, n31, n54, n105, n114, n163, n188, n215, n229, n288, n296,
+            n332, n342, n410, n415, n429, n458, n469, n495, n506, n516, n519,
+            n549, n613, n636, n644, n679, n722, n726, n740, n752, n769]
+  valve_length_m: 1.0         # length given to valve edges in the graph
+
+simulation:
+  day: 0                      # day of the demand patterns used for the test
+  start_clocktime_h: 4.0      # campaign starts at 04:00
+  duration_min: 60            # campaign always lasts one hour
+  required_pressure: 20.0     # P_req (m)
+  minimum_pressure: 0.0
+  pressure_exponent: 0.5
+  emitter_exponent: 0.5       # beta in training
+  epanet_version: 2.2
+  trials: 300                 # EPANET maximum trials (50 is not always enough with PDD and emitters)
+
+zones:
+  K_values: [1, 3, 5, 7]
+  K_main: 5
+  louvain_seed: 42
+  louvain_resolution: 1.0
+  max_overshoot: 1.3          # a zone may grow up to 1.3 times its target size
+
+uncertainty:                  # lognormal factors, median 1
+  sigma_global: 0.05          # once per campaign, all nodes
+  sigma_node: 0.10            # once per campaign, per node
+  sigma_step: 0.02            # once per step, all nodes
+
+noise:
+  sigma_pressure: 0.1         # m, per reading
+  sigma_offset: 0.2           # m, constant per sensor and campaign
+  flow_rel: 0.01              # relative std of the inlet flow meter
+
+leaks:
+  C_min: 1.0e-4               # m3/s/m^beta, log-uniform
+  C_max: 6.0e-4
+
+model_error:                  # only used by robustness scenarios
+  roughness_sigma: 0.0        # lognormal factor on pipe roughness
+  diameter_reduction_max: 0.0 # uniform reduction of pipe diameters, 0 to max
+
+dataset:
+  n_campaigns: 10000
+  seed: 2026
+  chunk_size: 250
+  workers: 0                  # 0 = number of CPU cores
+  split_fractions: [0.70, 0.15, 0.15]
+  split_seed: 7
+
+robustness:
+  n_campaigns: 1500
+  seed: 9001
+  scenarios:
+    demand_global_high: {uncertainty: {sigma_global: 0.10}}
+    roughness_10: {model_error: {roughness_sigma: 0.10}}
+    roughness_20: {model_error: {roughness_sigma: 0.20}}
+    diameter_10: {model_error: {diameter_reduction_max: 0.10}}
+    beta_08: {simulation: {emitter_exponent: 0.8}}
+    beta_12: {simulation: {emitter_exponent: 1.2}}
+    noise_high: {noise: {sigma_pressure: 0.3, sigma_offset: 0.5}}
+    # real_model: {network: {true_inp_file: data/L-TOWN_v2_Real.inp}}
+
+model:
+  hidden: 64
+  layers: 6
+  dropout: 0.1
+  virtual_node: true
+
+mlp:
+  hidden: 256
+  layers: 2
+  dropout: 0.1
+
+training:
+  epochs: 150
+  batch_size: 32
+  lr: 1.0e-3
+  weight_decay: 1.0e-5
+  patience: 20
+  seeds: [0, 1, 2]
+  device: auto

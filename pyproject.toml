@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leakaboo"
+version = "0.1.0"
+description = "Leak localization with graph neural networks and simulated step testing"
+requires-python = ">=3.10"
+dependencies = [
+  "wntr>=1.2",
+  "numpy",
+  "scipy",
+  "networkx>=3.0",
+  "pyyaml",
+  "torch>=2.0",
+  "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+leakaboo = "leakaboo.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
