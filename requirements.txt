@@ -1,8 +1,0 @@
-wntr>=1.0
-networkx>=3.0
-numpy
-pandas
-pyyaml
-# model (later)
-# torch
-# torch-geometric

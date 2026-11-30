@@ -1,11 +1,10 @@
-# Quick test run: 600 campaigns, 200 per robustness scenario. Not for the paper results.
-paths:
-  out_dir: outputs_quick
+# Quick test run (600 campaigns). Not for the paper results.
+out_dir: outputs_quick
 network:
   inp_file: data/L-TOWN.inp
-  true_inp_file: null
-  remove_links: auto
+  real_inp_file: data/L-TOWN_Real.inp
   inlet_links: auto
+  outlet_links: []
   sensors:
   - n1
   - n4
@@ -40,94 +39,42 @@ network:
   - n740
   - n752
   - n769
-  valve_length_m: 1.0
-simulation:
-  day: 0
-  start_clocktime_h: 4.0
-  duration_min: 60
-  required_pressure: 20.0
-  minimum_pressure: 0.0
-  pressure_exponent: 0.5
-  emitter_exponent: 0.5
-  epanet_version: 2.2
-  trials: 300
-zones:
+step_test:
   K_values:
   - 1
-  - 3
   - 5
-  - 7
-  K_main: 5
+  start_h: 4.0
+  duration_min: 60
   louvain_seed: 42
-  louvain_resolution: 1.0
-  max_overshoot: 1.3
+simulation:
+  required_pressure: 20.0
+  emitter_exponent: 0.5
+  trials: 300
 uncertainty:
   sigma_global: 0.05
   sigma_node: 0.1
-  sigma_step: 0.02
 noise:
-  sigma_pressure: 0.1
-  sigma_offset: 0.2
+  sigma_pressure: 0.02
   flow_rel: 0.01
 leaks:
   C_min: 0.0001
   C_max: 0.0006
-model_error:
-  roughness_sigma: 0.0
-  diameter_reduction_max: 0.0
 dataset:
   n_campaigns: 600
+  n_real: 150
   seed: 2026
-  chunk_size: 100
-  workers: 0
-  split_fractions:
+  split:
   - 0.7
   - 0.15
   - 0.15
-  split_seed: 7
-robustness:
-  n_campaigns: 200
-  seed: 9001
-  scenarios:
-    demand_global_high:
-      uncertainty:
-        sigma_global: 0.1
-    roughness_10:
-      model_error:
-        roughness_sigma: 0.1
-    roughness_20:
-      model_error:
-        roughness_sigma: 0.2
-    diameter_10:
-      model_error:
-        diameter_reduction_max: 0.1
-    beta_08:
-      simulation:
-        emitter_exponent: 0.8
-    beta_12:
-      simulation:
-        emitter_exponent: 1.2
-    noise_high:
-      noise:
-        sigma_pressure: 0.3
-        sigma_offset: 0.5
+  workers: 0
 model:
   hidden: 64
   layers: 6
   dropout: 0.1
-  virtual_node: true
-mlp:
-  hidden: 256
-  layers: 2
-  dropout: 0.1
 training:
-  epochs: 150
+  epochs: 60
   batch_size: 32
   lr: 0.001
-  weight_decay: 1.0e-05
-  patience: 20
-  seeds:
-  - 0
-  - 1
-  - 2
-  device: auto
+  patience: 10
+  seed: 0

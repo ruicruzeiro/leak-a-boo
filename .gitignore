@@ -4,3 +4,6 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .DS_Store
+.venv/
+# EPANET temp files left behind by interrupted simulations (e.g. enfB1aWW)
+/en??????

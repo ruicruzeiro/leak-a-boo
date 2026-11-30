@@ -1,249 +1,246 @@
-"""Loading the network, isolating the DMA and building its graph."""
+"""The DMA (Section III-B) and the step-testing zones (Section III-C)."""
 from __future__ import annotations
 
-import logging
-from dataclasses import dataclass, field
+import json
+import os
+import tempfile
+from dataclasses import asdict, dataclass
 
 import networkx as nx
 import numpy as np
 import wntr
 
-log = logging.getLogger(__name__)
 
-
-def load_network(path) -> wntr.network.WaterNetworkModel:
-    return wntr.network.WaterNetworkModel(str(path))
-
-
-def _multigraph(wn) -> nx.MultiGraph:
+# ------------------------------------------------------------------ DMA
+def _graph(wn) -> nx.MultiGraph:
     g = nx.MultiGraph()
     g.add_nodes_from(wn.node_name_list)
-    for name, link in wn.links():
-        g.add_edge(link.start_node_name, link.end_node_name, key=name)
+    for name, l in wn.links():
+        g.add_edge(l.start_node_name, l.end_node_name, key=name)
     return g
 
 
-def _has_reservoir(nodes, reservoirs) -> bool:
-    return any(n in reservoirs for n in nodes)
-
-
-def find_links_to_remove(wn) -> list[str]:
-    """Pumps, links attached to tanks, and valves that are the only way into a part
-    of the network without a reservoir (for example the PRV that feeds Area B)."""
-    reservoirs = set(wn.reservoir_name_list)
-    remove = set(wn.pump_name_list)
-    for t in wn.tank_name_list:
-        remove.update(wn.get_links_for_node(t))
-    g = _multigraph(wn)
-    for name in remove:
-        link = wn.get_link(name)
-        if g.has_edge(link.start_node_name, link.end_node_name, key=name):
-            g.remove_edge(link.start_node_name, link.end_node_name, key=name)
-    g.remove_nodes_from(wn.tank_name_list)
-    changed = True
-    while changed:
-        changed = False
-        for name in wn.valve_name_list:
-            if name in remove:
-                continue
-            link = wn.get_link(name)
-            u, v = link.start_node_name, link.end_node_name
-            if not g.has_edge(u, v, key=name):
-                continue
-            g.remove_edge(u, v, key=name)
-            comps = [c for c in nx.connected_components(g) if u in c or v in c]
-            if any(not _has_reservoir(c, reservoirs) for c in comps) and \
-                    any(_has_reservoir(c, reservoirs) for c in comps):
-                remove.add(name)
-                changed = True
-            else:
-                g.add_edge(u, v, key=name)
-    return sorted(remove)
-
-
-def extract_dma(wn, remove_links="auto") -> tuple[wntr.network.WaterNetworkModel, list[str]]:
-    """Remove the given links and keep only the part connected to the reservoirs.
-    The model is modified in place and returned with the list of removed links."""
-    if remove_links == "auto":
-        remove_links = find_links_to_remove(wn)
-    reservoirs = set(wn.reservoir_name_list)
-    g = _multigraph(wn)
-    for name in remove_links:
-        link = wn.get_link(name)
-        g.remove_edge(link.start_node_name, link.end_node_name, key=name)
-    keep = set()
-    for comp in nx.connected_components(g):
-        if _has_reservoir(comp, reservoirs):
-            keep |= comp
-    drop_nodes = [n for n in wn.node_name_list if n not in keep]
-    drop_links = sorted(set(remove_links) | {
-        name for name, l in wn.links()
-        if l.start_node_name not in keep or l.end_node_name not in keep})
-    gone = set(drop_nodes) | set(drop_links)
-    for cname in list(wn.control_name_list):
-        ctrl = wn.get_control(cname)
-        if any(getattr(o, "name", None) in gone for o in ctrl.requires()):
-            wn.remove_control(cname)
-    for name in drop_links:
-        wn.remove_link(name, force=True)
-    for name in drop_nodes:
-        wn.remove_node(name, force=True)
-    log.info("DMA extracted: removed %d links and %d nodes", len(drop_links), len(drop_nodes))
-    return wn, list(remove_links)
-
-
-def find_inlets(wn, inlet_links="auto") -> tuple[list[str], set[str]]:
-    """Return the inlet links and the set of nodes on the supply side of them
-    (reservoirs and any junction between a reservoir and its valve)."""
-    reservoirs = set(wn.reservoir_name_list)
-    g = _multigraph(wn)
+def extract_dma(wn, inlet_links="auto", outlet_links=(), at_time=0):
+    """Cut the DMA out of the network model. With ``inlet_links="auto"`` the DMA is
+    the part fed by the reservoirs (works for L-Town). Otherwise it is the part
+    between the given inlet and outlet links, which works for any EPANET model."""
     if inlet_links == "auto":
-        g_nv = g.copy()
-        for v in wn.valve_name_list:
-            l = wn.get_link(v)
-            g_nv.remove_edge(l.start_node_name, l.end_node_name, key=v)
-        supply = set()
-        for comp in nx.connected_components(g_nv):
-            if _has_reservoir(comp, reservoirs) and len(comp) < 0.5 * wn.num_nodes:
-                supply |= comp
-        inlet_links = [v for v in wn.valve_name_list
-                       if (wn.get_link(v).start_node_name in supply) !=
-                          (wn.get_link(v).end_node_name in supply)]
-        if not inlet_links:  # no valves next to the reservoirs
-            supply = set(reservoirs)
-            inlet_links = sorted({l for r in reservoirs for l in wn.get_links_for_node(r)})
-    else:
-        g_cut = g.copy()
-        for name in inlet_links:
-            l = wn.get_link(name)
-            g_cut.remove_edge(l.start_node_name, l.end_node_name, key=name)
-        supply = set()
-        for comp in nx.connected_components(g_cut):
-            if _has_reservoir(comp, reservoirs):
-                supply |= comp
-    return sorted(inlet_links), supply
+        return _extract_auto(wn)
+    return _extract_between(wn, list(inlet_links), list(outlet_links), at_time)
+
+
+def _extract_between(wn, inlets, outlets, at_time):
+    """Keep what lies between the inlet and outlet links. The upstream end of each
+    inlet is fed by a new reservoir with the head it has in the full network at
+    ``at_time`` (seconds after the start of the patterns)."""
+    sources = set(wn.reservoir_name_list) | set(wn.tank_name_list)
+    ends = lambda names: {n for x in names for n in
+                          (wn.get_link(x).start_node_name, wn.get_link(x).end_node_name)}
+    g = _graph(wn)
+    for name in inlets + outlets:
+        l = wn.get_link(name)
+        g.remove_edge(l.start_node_name, l.end_node_name, key=name)
+    dma = set().union(*[c for c in map(set, nx.connected_components(g))
+                        if c & ends(inlets) and not c & sources])
+    if not dma:
+        raise ValueError("No DMA found. The inlet and outlet links must close its boundary.")
+    upstream = ends(inlets) - dma
+    t = wn.options.time
+    t.duration = int(at_time)
+    t.hydraulic_timestep = t.report_timestep = max(int(at_time), 60)
+    prefix = os.path.join(tempfile.mkdtemp(), "full")
+    head = wntr.sim.EpanetSimulator(wn).run_sim(file_prefix=prefix).node["head"].iloc[-1]
+    keep = dma | upstream
+    drop_links = set(outlets) | {n for n, l in wn.links()
+                                 if l.start_node_name not in keep or l.end_node_name not in keep}
+    for c in list(wn.control_name_list):
+        wn.remove_control(c)
+    for n in drop_links:
+        wn.remove_link(n, force=True)
+    for n in [n for n in wn.node_name_list if n not in keep]:
+        wn.remove_node(n, force=True)
+    rough = {"H-W": 140.0, "D-W": 1e-4, "C-M": 0.011}[wn.options.hydraulic.headloss]
+    for u in upstream & set(wn.junction_name_list):
+        for d in wn.get_node(u).demand_timeseries_list:
+            d.base_value = 0.0
+        wn.add_reservoir(f"R_{u}", base_head=float(head[u]),
+                         coordinates=wn.get_node(u).coordinates)
+        wn.add_pipe(f"P_{u}", f"R_{u}", u, length=1.0, diameter=1.0, roughness=rough)
+    return wn, sorted(drop_links)
+
+
+def _extract_auto(wn):
+    """Keep the part of the network fed by the reservoirs. Pumps, tanks and any
+    valve that is the only way into a part without a reservoir (Area B's PRV)
+    are removed, so in L-Town only Area A is left."""
+    res = set(wn.reservoir_name_list)
+    has_res = lambda comp: bool(comp & res)
+    g = _graph(wn)
+    remove = set(wn.pump_name_list) | {l for t in wn.tank_name_list for l in wn.get_links_for_node(t)}
+    for name in remove:
+        l = wn.get_link(name)
+        g.remove_edge(l.start_node_name, l.end_node_name, key=name)
+    for name in wn.valve_name_list:
+        l = wn.get_link(name)
+        g.remove_edge(l.start_node_name, l.end_node_name, key=name)
+        comps = [set(c) for c in nx.connected_components(g)
+                 if l.start_node_name in c or l.end_node_name in c]
+        if any(has_res(c) for c in comps) and not all(has_res(c) for c in comps):
+            remove.add(name)
+        else:
+            g.add_edge(l.start_node_name, l.end_node_name, key=name)
+    keep = set().union(*[c for c in map(set, nx.connected_components(g)) if has_res(c)])
+    drop_links = remove | {n for n, l in wn.links()
+                           if l.start_node_name not in keep or l.end_node_name not in keep}
+    for c in list(wn.control_name_list):
+        wn.remove_control(c)
+    for n in drop_links:
+        wn.remove_link(n, force=True)
+    for n in [n for n in wn.node_name_list if n not in keep]:
+        wn.remove_node(n, force=True)
+    return wn, sorted(drop_links)
 
 
 @dataclass
 class DMA:
-    """Everything the rest of the code needs to know about the DMA."""
-    nodes: list[str]                      # candidate leak junctions, in graph order
-    sensors: list[str]                    # sensor junctions inside the DMA
-    sensor_idx: np.ndarray                # index of each sensor in ``nodes``
-    inlet_links: list[str]
-    inlet_link_sign: list[int]            # +1 if flow start->end enters the DMA
-    inlet_nodes: list[str]                # DMA junctions downstream of the inlets
-    edges: list[tuple[int, int]]          # undirected, node indices
-    edge_links: list[str]
-    edge_length: np.ndarray               # m
-    edge_diameter: np.ndarray             # m
-    edge_is_valve: np.ndarray
-    elevation: np.ndarray                 # m
-    coords: np.ndarray                    # for plotting only
-    node_length: np.ndarray = field(default=None)   # half the length of adjacent pipes
-    removed_links: list[str] = field(default_factory=list)
+    nodes: list            # candidate leak junctions
+    sensors: list
+    sensor_idx: list
+    inlet_links: list      # PRV-1 and PRV-2 in L-Town
+    inlet_sign: list       # +1 if positive flow enters the DMA
+    inlet_idx: list        # junctions right after the inlets
+    edges: list            # (i, j) node indices
+    edge_links: list
+    length: list           # m
+    diameter: list         # m
+    elevation: list
+    coords: list
 
     @property
-    def n(self) -> int:
+    def n(self):
         return len(self.nodes)
-
-    @property
-    def m(self) -> int:
-        return len(self.sensors)
 
     def graph(self) -> nx.Graph:
         g = nx.Graph()
         g.add_nodes_from(range(self.n))
-        for (i, j), name, length in zip(self.edges, self.edge_links, self.edge_length):
-            if g.has_edge(i, j):   # parallel pipes, keep the shorter for distances
-                if length < g[i][j]["length"]:
-                    g[i][j].update(length=length, link=name)
-                continue
-            g.add_edge(i, j, length=float(length), link=name)
+        for (i, j), le in zip(self.edges, self.length):
+            if not g.has_edge(i, j) or le < g[i][j]["length"]:
+                g.add_edge(i, j, length=le)
         return g
 
-    def to_json(self) -> dict:
-        d = self.__dict__.copy()
-        for k, v in d.items():
-            if isinstance(v, np.ndarray):
-                d[k] = v.tolist()
-        d["edges"] = [list(e) for e in self.edges]
-        return d
+    def node_length(self) -> np.ndarray:
+        """Half the length of the pipes connected to each junction."""
+        out = np.zeros(self.n)
+        for (i, j), le in zip(self.edges, self.length):
+            out[i] += le / 2
+            out[j] += le / 2
+        return out
+
+    def save(self, path):
+        with open(path, "w") as f:
+            json.dump(asdict(self), f)
 
     @classmethod
-    def from_json(cls, d: dict) -> "DMA":
-        d = dict(d)
-        for k in ("sensor_idx", "edge_length", "edge_diameter", "edge_is_valve",
-                  "elevation", "coords", "node_length"):
-            d[k] = np.asarray(d[k])
-        d["edges"] = [tuple(e) for e in d["edges"]]
-        return cls(**d)
+    def load(cls, path):
+        with open(path) as f:
+            return cls(**json.load(f))
 
 
-def build_dma(wn, sensors, inlet_links="auto", valve_length_m=1.0, removed_links=()) -> DMA:
-    inlet_links, supply = find_inlets(wn, inlet_links)
+def build_dma(wn, sensors, inlet_links="auto") -> DMA:
+    res = set(wn.reservoir_name_list) | set(wn.tank_name_list)
+    g = _graph(wn)
+    if inlet_links == "auto":
+        # the supply side is what stays connected to a reservoir without crossing a valve
+        for v in wn.valve_name_list:
+            l = wn.get_link(v)
+            g.remove_edge(l.start_node_name, l.end_node_name, key=v)
+        supply = set().union(*[c for c in map(set, nx.connected_components(g))
+                               if c & res and len(c) < wn.num_nodes / 2])
+        inlets = [v for v in wn.valve_name_list if (wn.get_link(v).start_node_name in supply)
+                  != (wn.get_link(v).end_node_name in supply)]
+    else:
+        inlets = list(inlet_links)
+        for v in inlets:
+            l = wn.get_link(v)
+            g.remove_edge(l.start_node_name, l.end_node_name, key=v)
+        supply = set().union(*[c for c in map(set, nx.connected_components(g)) if c & res])
     nodes = [n for n in wn.junction_name_list if n not in supply]
-    index = {n: i for i, n in enumerate(nodes)}
-    edges, names, lengths, diams, is_valve = [], [], [], [], []
-    for name, link in wn.links():
-        u, v = link.start_node_name, link.end_node_name
-        if u in index and v in index:
-            edges.append((index[u], index[v]))
+    idx = {n: i for i, n in enumerate(nodes)}
+    edges, names, length, diam = [], [], [], []
+    for name, l in wn.links():
+        if l.start_node_name in idx and l.end_node_name in idx:
+            edges.append((idx[l.start_node_name], idx[l.end_node_name]))
             names.append(name)
-            valve = name in wn.valve_name_list
-            is_valve.append(valve)
-            lengths.append(valve_length_m if valve else link.length)
-            diams.append(link.diameter)
-    signs, inlet_nodes = [], []
-    for name in inlet_links:
-        l = wn.get_link(name)
-        if l.start_node_name in supply:
-            signs.append(1)
-            inlet_nodes.append(l.end_node_name)
-        else:
-            signs.append(-1)
-            inlet_nodes.append(l.start_node_name)
-    sensors_in = [s for s in sensors if s in index]
-    missing = [s for s in sensors if s not in index]
-    if missing:
-        log.info("%d sensors are outside the DMA and are ignored", len(missing))
-    lengths = np.asarray(lengths, float)
-    node_length = np.zeros(len(nodes))
-    for (i, j), le, valve in zip(edges, lengths, is_valve):
-        if not valve:
-            node_length[i] += le / 2
-            node_length[j] += le / 2
-    coords = np.array([wn.get_node(n).coordinates or (0.0, 0.0) for n in nodes], float)
-    return DMA(
-        nodes=nodes,
-        sensors=sensors_in,
-        sensor_idx=np.array([index[s] for s in sensors_in], int),
-        inlet_links=inlet_links,
-        inlet_link_sign=signs,
-        inlet_nodes=sorted(set(inlet_nodes)),
-        edges=edges,
-        edge_links=names,
-        edge_length=lengths,
-        edge_diameter=np.asarray(diams, float),
-        edge_is_valve=np.asarray(is_valve, bool),
-        elevation=np.array([wn.get_node(n).elevation for n in nodes], float),
-        coords=coords,
-        node_length=node_length,
-        removed_links=list(removed_links),
-    )
+            is_pipe = name in wn.pipe_name_list
+            length.append(float(l.length) if is_pipe else 1.0)
+            diam.append(float(l.diameter))
+    sign = [1 if wn.get_link(v).start_node_name in supply else -1 for v in inlets]
+    inlet_nodes = [wn.get_link(v).end_node_name if s == 1 else wn.get_link(v).start_node_name
+                   for v, s in zip(inlets, sign)]
+    sensors = [s for s in sensors if s in idx]
+    return DMA(nodes=nodes, sensors=sensors, sensor_idx=[idx[s] for s in sensors],
+               inlet_links=inlets, inlet_sign=sign, inlet_idx=[idx[n] for n in inlet_nodes],
+               edges=edges, edge_links=names, length=length, diameter=diam,
+               elevation=[float(wn.get_node(n).elevation) for n in nodes],
+               coords=[list(wn.get_node(n).coordinates) for n in nodes])
 
 
-def summary(dma: DMA) -> dict:
-    pipes = ~dma.edge_is_valve
-    return {
-        "junctions": dma.n,
-        "pipes": int(pipes.sum()),
-        "valves_inside": int(dma.edge_is_valve.sum()),
-        "total_length_km": float(dma.edge_length[pipes].sum() / 1000),
-        "diameter_mm": [float(dma.edge_diameter[pipes].min() * 1000),
-                        float(dma.edge_diameter[pipes].max() * 1000)],
-        "elevation_m": [float(dma.elevation.min()), float(dma.elevation.max())],
-        "sensors": dma.m,
-        "inlet_links": dma.inlet_links,
-        "removed_links": dma.removed_links,
-    }
+# ------------------------------------------------------------------ zones
+@dataclass
+class Zones:
+    K: int
+    zone: list        # zone of each node, 0..K-1, the last one is never isolated
+    closures: list    # pipes closed at each of the K-1 closures
+
+    def isolated_at(self) -> np.ndarray:
+        """Step at which each node is isolated (K if never)."""
+        z = np.asarray(self.zone)
+        return np.where(z < self.K - 1, z + 1, self.K)
+
+    def sensor_active(self, dma: DMA) -> np.ndarray:
+        """(K, M) True while the sensor is still supplied."""
+        return np.arange(self.K)[:, None] < self.isolated_at()[dma.sensor_idx][None, :]
+
+
+def build_zones(dma: DMA, K: int, seed: int = 42) -> Zones:
+    """Louvain communities joined into K zones, from the farthest from the inlets
+    towards them. A group is added only if every remaining node can still reach an inlet."""
+    if K == 1:
+        return Zones(1, [0] * dma.n, [])
+    g = dma.graph()
+    inlets = set(dma.inlet_idx)
+    groups = [set(c) for c in nx.community.louvain_communities(g, seed=seed)]
+    dist = nx.multi_source_dijkstra_path_length(g, inlets, weight="length")
+    far = [np.mean([dist[i] for i in c]) for c in groups]
+    group_of = {i: k for k, c in enumerate(groups) for i in c}
+    free = sorted((i for i, c in enumerate(groups) if not c & inlets), key=lambda i: -far[i])
+    active = set(range(dma.n))
+
+    def ok(zone):
+        rest = g.subgraph(active - zone)
+        return all(set(c) & inlets for c in nx.connected_components(rest))
+
+    zones = []
+    for z in range(K - 1):
+        target = len(active) / (K - z)
+        zone = set()
+        while len(zone) < target:
+            # farthest group next to the zone, otherwise the farthest anywhere
+            near = {group_of[j] for i in zone for j in g.neighbors(i)}
+            cands = [gi for gi in free if gi in near] + [gi for gi in free if gi not in near]
+            gi = next((gi for gi in cands if len(zone) + len(groups[gi]) <= 1.3 * target
+                       and ok(zone | groups[gi])), None)
+            if gi is None:
+                break
+            zone |= groups[gi]
+            free.remove(gi)
+        zones.append(zone)
+        active -= zone
+    zones.append(active)
+    zone_of = np.empty(dma.n, int)
+    for k, zn in enumerate(zones):
+        zone_of[list(zn)] = k
+    closures = [[name for (a, b), name in zip(dma.edges, dma.edge_links)
+                 if min(zone_of[a], zone_of[b]) == k and max(zone_of[a], zone_of[b]) > k]
+                for k in range(K - 1)]
+    return Zones(K, zone_of.tolist(), closures)

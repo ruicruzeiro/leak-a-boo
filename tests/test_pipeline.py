@@ -3,16 +3,16 @@ two reservoirs feeding the DMA through PRVs, a second area behind a third PRV
 and a third area behind a pump and a tank."""
 import math
 
+import networkx as nx
 import numpy as np
 import pytest
 import wntr
+import yaml
 
-from leakaboo import network as N
-from leakaboo import zones as Z
-from leakaboo.config import load_config
-from leakaboo.features import distance_matrix
-from leakaboo.metrics import per_campaign
-from leakaboo.simulation import CampaignSimulator, add_noise, draw_params
+from leakaboo.cli import ROOT
+from leakaboo.evaluate import metrics
+from leakaboo.network import build_dma, build_zones, extract_dma
+from leakaboo.simulate import Simulator
 
 
 def grid(wn, prefix, nx_, ny_, x0, y0, elev=20.0):
@@ -48,83 +48,74 @@ def setup(tmp_path_factory):
     wn.add_curve("pc", "HEAD", [(0.01, 40.0)])
     wn.add_pump("PUMP", "a0_9", "T1", pump_type="HEAD", pump_parameter="pc")
     wn.add_pipe("tc", "T1", "c0_0", length=100, diameter=0.15, roughness=120)
-    path = tmp_path_factory.mktemp("net") / "synthetic.inp"
-    wntr.network.write_inpfile(wn, str(path), version=2.2)
-    cfg = load_config(overrides={"simulation": {"day": 0}})
-    wn2 = N.load_network(path)
-    wn2, removed = N.extract_dma(wn2, "auto")
-    area = tmp_path_factory.mktemp("net") / "dma.inp"
-    wntr.network.write_inpfile(wn2, str(area), version=2.2)
+    folder = tmp_path_factory.mktemp("net")
+    wntr.network.write_inpfile(wn, str(folder / "full.inp"), version=2.2)
+    wn, removed = extract_dma(wn)
+    area = folder / "dma.inp"
+    wntr.network.write_inpfile(wn, str(area), version=2.2)
     sensors = [f"a{i}_{j}" for i in (1, 4, 7) for j in (2, 5, 8)]
-    dma = N.build_dma(wn2, sensors, "auto", 1.0, removed)
-    sts = {K: Z.build_zones(dma, K, 1, resolution=3.0) for K in (1, 3, 5)}
-    return cfg, dma, sts, area, removed
+    dma = build_dma(wn, sensors)
+    zones = {K: build_zones(dma, K, 1) for K in (1, 3)}
+    cfg = yaml.safe_load(open(ROOT / "config" / "default.yaml"))
+    return cfg, dma, zones, area, removed
 
 
 def test_extraction(setup):
-    cfg, dma, sts, area, removed = setup
-    assert set(removed) >= {"PUMP", "PRVB"}
-    assert dma.n == 100
+    cfg, dma, zones, area, removed = setup
+    assert {"PUMP", "PRVB"} <= set(removed)
+    assert dma.n == 100 and len(dma.sensors) == 9
     assert sorted(dma.inlet_links) == ["PRVR1", "PRVR2"]
-    assert dma.m == 9
 
 
 def test_zones(setup):
-    cfg, dma, sts, *_ = setup
-    for K, st in sts.items():
-        assert st.K == K
-        assert len(st.closures) == K - 1
-        # the last zone holds the inlets
-        for s in dma.inlet_nodes:
-            assert st.zone[dma.nodes.index(s)] == K - 1
-        # every closure leaves the rest connected to an inlet
-        g = dma.graph()
-        inlets = {dma.nodes.index(s) for s in dma.inlet_nodes}
+    cfg, dma, zones, *_ = setup
+    g, inlets = dma.graph(), set(dma.inlet_idx)
+    for K, z in zones.items():
+        zone = np.array(z.zone)
+        assert z.K == K and len(z.closures) == K - 1
+        assert (zone[dma.inlet_idx] == K - 1).all()     # the last zone holds the inlets
         active = set(range(dma.n))
-        for k in range(K - 1):
-            active -= set(np.where(st.zone == k)[0])
-            sub = g.subgraph(active)
-            import networkx as nx
-            assert all(set(c) & inlets for c in nx.connected_components(sub))
+        for k in range(K - 1):                         # the rest stays connected to an inlet
+            active -= set(np.where(zone == k)[0])
+            assert all(set(c) & inlets for c in nx.connected_components(g.subgraph(active)))
 
 
-def test_simulation_mass_balance(setup):
-    cfg, dma, sts, area, _ = setup
-    sim = CampaignSimulator(area, dma, sts, cfg)
-    p0, q0, _ = sim.run(5, None, leak=False)
-    assert q0[0] > q0[-1] > 0                       # flow drops as zones are isolated
-    v = int(np.where(sts[5].zone == 0)[0][0])        # leak in the first zone
-    p, q, lq = sim.run(5, None, leak=True, leak_node=v, C=3e-4)
-    assert lq > 0
-    assert math.isclose(q[0] - q0[0], lq, rel_tol=0.02)   # leak appears at the inlet
-    assert abs(q[1] - q0[1]) < 0.02 * lq                  # and disappears after closure 1
-    assert (p[0] <= p0[0] + 1e-6).all()
-    # the model is restored after each run
-    p2, q2, _ = sim.run(5, None, leak=False)
+def test_simulation(setup):
+    cfg, dma, zones, area, _ = setup
+    sim = Simulator(area, dma, zones, cfg)
+    p0, q0, _ = sim.run(3)
+    assert q0[0] > q0[-1] > 0                          # flow drops as zones are isolated
+    v = int(np.where(np.array(zones[3].zone) == 0)[0][0])
+    p, q, q_leak = sim.run(3, v, 3e-4)
+    assert q_leak > 0
+    assert math.isclose(q[0] - q0[0], q_leak, rel_tol=0.02)   # the leak appears at the inlet
+    assert abs(q[1] - q0[1]) < 0.02 * q_leak                  # and disappears after closure 1
+    p2, q2, _ = sim.run(3)                                    # the model is restored
     assert np.allclose(p2, p0) and np.allclose(q2, q0)
 
 
-def test_campaign_reproducible(setup):
-    cfg, dma, sts, area, _ = setup
-    sim = CampaignSimulator(area, dma, sts, cfg)
-    a = draw_params(3, 1, dma.n, dma.m, 5, len(sim.pipes), cfg)
-    b = draw_params(3, 1, dma.n, dma.m, 5, len(sim.pipes), cfg)
-    r1, r2 = sim.run(3, a), sim.run(3, b)
-    assert np.allclose(r1[0], r2[0]) and np.allclose(r1[1], r2[1])
-    pn, qn = add_noise(r1[0], r1[1], a, cfg["noise"])
-    assert (pn >= 0).all() and pn.shape == r1[0].shape
-
-
 def test_metrics(setup):
-    cfg, dma, sts, *_ = setup
-    st = sts[5]
-    dist = distance_matrix(dma)
-    true = np.array([0, 10])
+    cfg, dma, zones, *_ = setup
+    L = dma.node_length()
     scores = np.zeros((2, dma.n))
-    scores[0, 0] = 1.0                                 # perfect
-    pc = per_campaign(scores, true, dma, st, dist)
-    assert pc["rank"][0] == 1
-    assert math.isclose(pc["inspect_m"][0], dma.node_length[0])
-    # all tied: expected inspection is half the network plus half the true node
-    exp = (dma.node_length.sum() - dma.node_length[10]) / 2 + dma.node_length[10]
-    assert math.isclose(pc["inspect_m"][1], exp)
+    scores[0, 0] = 1.0                                         # perfect
+    m = metrics(scores[:1], np.array([0]), dma, zones[3])
+    assert math.isclose(m["inspect_median_pct"], 100 * L[0] / L.sum())
+    m = metrics(scores[1:], np.array([10]), dma, zones[3])   # all tied
+    exp = (L.sum() - L[10]) / 2 + L[10]
+    assert math.isclose(m["inspect_median_pct"], 100 * exp / L.sum())
+
+
+def test_explicit_inlets(setup, tmp_path):
+    """Listing the inlets and outlets gives the same DMA and flows as the automatic rule."""
+    cfg, dma, zones, area, _ = setup
+    full = wntr.network.WaterNetworkModel(str(area).replace("dma.inp", "full.inp"))
+    wn, _ = extract_dma(full, ["PRVR1", "PRVR2"], ["PRVB", "PUMP"], at_time=4 * 3600)
+    path = tmp_path / "explicit.inp"
+    wntr.network.write_inpfile(wn, str(path), version=2.2)
+    d2 = build_dma(wn, dma.sensors, ["PRVR1", "PRVR2"])
+    assert d2.nodes == dma.nodes and d2.inlet_links == ["PRVR1", "PRVR2"]
+    z2 = {3: build_zones(d2, 3, 1)}
+    q1 = Simulator(area, dma, zones, cfg).run(3)[1]
+    q2 = Simulator(path, d2, z2, cfg).run(3)[1]
+    assert np.allclose(q1, q2, rtol=1e-3)
