@@ -1,80 +1,99 @@
 # Quick test run (600 campaigns). Not for the paper results.
 out_dir: outputs_quick
+
 network:
-  inp_file: data/L-TOWN.inp
-  real_inp_file: data/L-TOWN_Real.inp
+  inp_file: data/L-TOWN.inp # nominal model (training and residuals)
+  real_inp_file: data/L-TOWN_Real.inp # "real" network for the robustness test
+  # Links through which water enters the DMA. "auto" works for L-Town (gravity
+  # supply through PRVs). For other networks, list them, e.g. [PRV-1, PRV-2], and
+  # list in outlet_links every other link between the DMA and the rest of the network.
   inlet_links: auto
   outlet_links: []
   sensors:
-  - n1
-  - n4
-  - n31
-  - n54
-  - n105
-  - n114
-  - n163
-  - n188
-  - n215
-  - n229
-  - n288
-  - n296
-  - n332
-  - n342
-  - n410
-  - n415
-  - n429
-  - n458
-  - n469
-  - n495
-  - n506
-  - n516
-  - n519
-  - n549
-  - n613
-  - n636
-  - n644
-  - n679
-  - n722
-  - n726
-  - n740
-  - n752
-  - n769
+    [
+      n1,
+      n4,
+      n31,
+      n54,
+      n105,
+      n114,
+      n163,
+      n188,
+      n215,
+      n229,
+      n288,
+      n296,
+      n332,
+      n342,
+      n410,
+      n415,
+      n429,
+      n458,
+      n469,
+      n495,
+      n506,
+      n516,
+      n519,
+      n549,
+      n613,
+      n636,
+      n644,
+      n679,
+      n722,
+      n726,
+      n740,
+      n752,
+      n769,
+    ]
+
 step_test:
-  K_values:
-  - 1
-  - 5
-  start_h: 4.0
-  duration_min: 60
+  K_values: [5] # zones; campaigns with fewer closures are the first steps of these
+  start_h: 4.0 # 04:00
+  duration_min: 60 # K steps of duration_min / K minutes (12 min for K = 5)
   louvain_seed: 42
+  max_cut: 4 # maximum number of pipes closed at each closure (null = no limit)
+
 simulation:
   required_pressure: 20.0
   emitter_exponent: 0.5
   trials: 300
-uncertainty:
-  sigma_global: 0.05
-  sigma_node: 0.1
+  background: # leakage spread over all junctions, proportional to pipe length
+    fraction: 0.10 # of the night consumption, in the nominal model
+    sigma_global: 0.20 # lognormal factor, once per campaign
+    sigma_node: 0.50 # lognormal factor, once per campaign and junction
+
+uncertainty: # lognormal demand factors with mean 1
+  sigma_global: 0.05 # once per campaign, all nodes
+  sigma_node: 0.10 # once per campaign, each node
+  sigma_step_global: 0.02 # once per step, all nodes
+  sigma_step_node: 0.30 # once per step, each node
+
 noise:
-  sigma_pressure: 0.02
-  flow_rel: 0.01
+  sigma_pressure_reading: 0.08 # m, one-minute reading; a step averages 12 readings
+  sigma_offset: 0.10 # m, per sensor and campaign, the same at every step
+  flow_rel: 0.01 # relative to the inlet flow, per step
+
 leaks:
-  C_min: 0.0001
-  C_max: 0.0006
+  C_min: 1.0e-4 # m3/s/m^0.5, log-uniform
+  C_max: 6.0e-4
+
 dataset:
   n_campaigns: 600
-  n_real: 150
+  n_real: 300 # campaigns on the real network, leaks at every junction
   seed: 2026
-  split:
-  - 0.7
-  - 0.15
-  - 0.15
-  workers: 0
+  split: [0.70, 0.15, 0.15]
+  workers: 0 # 0 = all CPU cores
+
 model:
   hidden: 64
   layers: 6
   dropout: 0.1
+
 training:
   epochs: 60
   batch_size: 32
-  lr: 0.001
+  lr: 1.0e-3
   patience: 10
   seed: 0
+  repetitions: 1 # different junction split and training seed in each
+  ablations: true # GNN with flow only, first repetition

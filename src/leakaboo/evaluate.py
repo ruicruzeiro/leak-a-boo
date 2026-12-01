@@ -1,4 +1,4 @@
-"""Step-testing baseline, metrics and figure (Sections III-G and III-H)."""
+"""Baselines, metrics and figure (Sections III-G and III-H)."""
 from __future__ import annotations
 
 import numpy as np
@@ -6,52 +6,88 @@ import numpy as np
 from .network import DMA, Zones
 
 
-def step_test(q, q_nom, zones: Zones, tau: float) -> np.ndarray:
-    """Zone with the largest flow drop in excess of the leak-free drop, if above
-    ``tau``, otherwise the inlet zone. Every junction of that zone gets the same score."""
-    if zones.K == 1:
-        return np.zeros((len(q), len(zones.zone)))
-    excess = (q[:, :-1] - q[:, 1:]) - (q_nom[:-1] - q_nom[1:])
-    zone = np.where(excess.max(1) > tau, excess.argmax(1), zones.K - 1)
-    return (np.asarray(zones.zone)[None] == zone[:, None]).astype(float)
+# ------------------------------------------------------------------ step testing
+def _zone_scores(q, q_nom, c, tau):
+    """(B, c + 1): excess flow drop at each of the first ``c`` closures, and ``tau`` for
+    the zone that was not isolated."""
+    excess = (q[:, :c] - q[:, 1:c + 1]) - (q_nom[:c] - q_nom[1:c + 1])
+    return np.c_[excess, np.full(len(q), tau)]
 
 
-def fit_tau(q, q_nom, zones: Zones, true_zone) -> float:
+def step_test(q, q_nom, zones: Zones, c: int, tau: float) -> np.ndarray:
+    """Score of each junction after ``c`` closures. The isolated zones are ranked by their
+    flow drop in excess of the leak-free drop; the zone that is still supplied is placed
+    as if its excess were ``tau``. Every junction of a zone gets the score of its zone."""
+    zone = np.asarray(zones.truncate(c).zone)
+    if c == 0:
+        return np.zeros((len(q), len(zone)))
+    return _zone_scores(q, q_nom, c, tau)[:, zone]
+
+
+def fit_tau(q, q_nom, zones: Zones, c: int, true_node) -> float:
     """Threshold with the best zone accuracy on the validation set."""
-    if zones.K == 1:
+    if c == 0:
         return 0.0
-    excess = ((q[:, :-1] - q[:, 1:]) - (q_nom[:-1] - q_nom[1:])).max(1)
-    zone = np.asarray(zones.zone)
-    accuracy = lambda t: (zone[step_test(q, q_nom, zones, t).argmax(1)] == true_zone).mean()
-    return float(max(np.quantile(excess, np.linspace(0, 1, 101)), key=accuracy))
+    zone = np.asarray(zones.truncate(c).zone)[true_node]
+    excess = _zone_scores(q, q_nom, c, 0.0)[:, :c]
+    accuracy = lambda t: (_zone_scores(q, q_nom, c, t).argmax(1) == zone).mean()
+    return float(max(np.quantile(excess, np.linspace(0, 1, 201)), key=accuracy))
 
 
-def metrics(scores, true, dma: DMA, zones: Zones) -> dict:
-    """Junctions are inspected in decreasing order of score. Ties are inspected in
-    random order, so the expected length is used."""
+# ------------------------------------------------------------------ correlation
+def correlation(rp, rq, sig_p, sig_q, nominal, active, c, p_scale, q_scale) -> np.ndarray:
+    """Model-based baseline: Pearson correlation between the measured residuals and the
+    residuals simulated with a leak at each junction, over the sensors still supplied and
+    the inlet flow at the first ``c + 1`` steps. Pressures and flows are scaled as for the
+    GNN. ``sig_p`` (N, K, M) and ``sig_q`` (N, K) are the simulated leak signatures."""
+    s = slice(0, c + 1)
+    m = active[s]
+    x = np.c_[rp[:, s][:, m] / p_scale, rq[:, s] / q_scale]
+    y = np.c_[(sig_p - nominal["p"])[:, s][:, m] / p_scale, (sig_q - nominal["q"])[:, s] / q_scale]
+    std = lambda a: (a - a.mean(1, keepdims=True)) / (a.std(1, keepdims=True) + 1e-12)
+    return std(x) @ std(y).T / x.shape[1]
+
+
+# ------------------------------------------------------------------ metrics
+def metrics(scores, true, dma: DMA, zones: Zones, dist) -> dict:
+    """Junctions are inspected in decreasing order of score, ties in random order, so
+    expected values are used. ``zones`` is always the full partition, whatever the number
+    of closures, so the zone accuracy means the same in every case."""
     L = dma.node_length()
     s_true = scores[np.arange(len(true)), true][:, None]
     above, tied = scores > s_true, scores == s_true
     inspect = (above * L).sum(1) + L[true] + ((tied * L).sum(1) - L[true]) / 2
     rank = above.sum(1) + 1 + (tied.sum(1) - 1) / 2
+    top = scores == scores.max(1, keepdims=True)
     zone = np.asarray(zones.zone)
-    zone_pred = zone[scores.argmax(1)]
+    n_top = top.sum(1)
+    zone_acc = (top & (zone[None] == zone[true][:, None])).sum(1) / n_top
+    distance = (top * dist[true]).sum(1) / n_top
     pct = 100 * inspect / L.sum()
     return {"inspect_median_pct": float(np.median(pct)),
             "inspect_p90_pct": float(np.percentile(pct, 90)),
             "top10": float((rank <= 10).mean()),
-            "zone_acc": float((zone_pred == zone[true]).mean()),
+            "zone_acc": float(zone_acc.mean()),
+            "distance_median_m": float(np.median(distance)),
             "n": int(len(true))}
 
 
-def table(results: dict) -> str:
-    cols = ["inspect_median_pct", "inspect_p90_pct", "top10", "zone_acc", "n"]
-    head = ["Test set", "K", "Method", "Inspection median (%)", "Inspection p90 (%)",
-            "Top-10", "Zone accuracy", "Campaigns"]
+COLS = ["inspect_median_pct", "inspect_p90_pct", "top10", "zone_acc", "distance_median_m", "n"]
+HEAD = ["Inspection median (%)", "Inspection p90 (%)", "Top-10", "Zone accuracy",
+        "Distance median (m)", "Campaigns"]
+
+
+def table(results: dict, key_names=("Test set", "K", "Closures", "Method")) -> str:
+    """``results`` maps a key tuple to a list of metric dicts, one per repetition.
+    With several repetitions, the mean and standard deviation are given."""
+    head = list(key_names) + HEAD + ["Repetitions"]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
-    for (test, K, method), r in results.items():
-        vals = [f"{r[c]:.3g}" for c in cols]
-        lines.append(f"| {test} | {K} | {method} | " + " | ".join(vals) + " |")
+    for key, runs in results.items():
+        vals = []
+        for c in COLS:
+            v = np.array([r[c] for r in runs], float)
+            vals.append(f"{v.mean():.3g}" + (f" ± {v.std(ddof=1):.2g}" if len(v) > 1 and c != "n" else ""))
+        lines.append("| " + " | ".join(map(str, key)) + " | " + " | ".join(vals) + f" | {len(runs)} |")
     return "\n".join(lines)
 
 
@@ -69,7 +105,7 @@ def figure(dma: DMA, zones: Zones, path):
     closed = {l for c in zones.closures for l in c}
     fig, ax = plt.subplots(figsize=(3.5, 3.2))
     for (i, j), name in zip(dma.edges, dma.edge_links):
-        ax.plot(*xy[[i, j]].T, lw=0.9, color=colors[min(zone[i], zone[j])], zorder=1)
+        ax.plot(*xy[[i, j]].T, lw=0.9, color=colors[min(zone[i], zone[j]) % len(colors)], zorder=1)
         if name in closed:
             ax.scatter(*xy[[i, j]].mean(0), s=10, fc="white", ec="k", lw=0.7, zorder=3)
     ax.scatter(*xy[dma.sensor_idx].T, marker="^", s=7, color="k", zorder=4)
@@ -85,7 +121,7 @@ def figure(dma: DMA, zones: Zones, path):
             at = xy[part][np.argmin(((xy[part] - c) ** 2).sum(1))]
             ax.text(*at, f"Z{k + 1}", ha="center", va="center", fontsize=6, fontweight="bold",
                     zorder=5, bbox=dict(boxstyle="square,pad=0.15", fc="white", ec="0.3", lw=0.6))
-    handles = [Line2D([], [], color=colors[k], lw=1.5,
+    handles = [Line2D([], [], color=colors[k % len(colors)], lw=1.5,
                       label=f"Zone {k + 1} ({(zone == k).sum()} nodes)") for k in range(zones.K)]
     handles += [Line2D([], [], ls="", marker="o", mfc="white", mec="k", label="Closed pipe"),
                 Line2D([], [], ls="", marker="^", color="k", label="Pressure sensor"),

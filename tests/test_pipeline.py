@@ -10,9 +10,10 @@ import wntr
 import yaml
 
 from leakaboo.cli import ROOT
-from leakaboo.evaluate import metrics
+from leakaboo.evaluate import correlation, fit_tau, metrics, step_test
+from leakaboo.model import distances
 from leakaboo.network import build_dma, build_zones, extract_dma
-from leakaboo.simulate import Simulator
+from leakaboo.simulate import Simulator, observe
 
 
 def grid(wn, prefix, nx_, ny_, x0, y0, elev=20.0):
@@ -96,14 +97,88 @@ def test_simulation(setup):
 
 def test_metrics(setup):
     cfg, dma, zones, *_ = setup
-    L = dma.node_length()
+    L, dist, z = dma.node_length(), distances(dma), zones[3]
     scores = np.zeros((2, dma.n))
     scores[0, 0] = 1.0                                         # perfect
-    m = metrics(scores[:1], np.array([0]), dma, zones[3])
+    m = metrics(scores[:1], np.array([0]), dma, z, dist)
     assert math.isclose(m["inspect_median_pct"], 100 * L[0] / L.sum())
-    m = metrics(scores[1:], np.array([10]), dma, zones[3])   # all tied
+    assert m["zone_acc"] == 1 and m["distance_median_m"] == 0
+    m = metrics(scores[1:], np.array([10]), dma, z, dist)    # all tied
     exp = (L.sum() - L[10]) / 2 + L[10]
     assert math.isclose(m["inspect_median_pct"], 100 * exp / L.sum())
+    zone = np.array(z.zone)                                   # expected zone accuracy
+    assert math.isclose(m["zone_acc"], (zone == zone[10]).mean())
+    assert math.isclose(m["distance_median_m"], dist[10].mean())
+
+
+def test_truncate(setup):
+    cfg, dma, zones, *_ = setup
+    z = zones[3]
+    t0, t1, t2 = z.truncate(0), z.truncate(1), z.truncate(2)
+    assert set(t0.zone) == {0} and t0.closures == []
+    assert t1.K == 2 and t1.closures == z.closures[:1]
+    assert (np.array(t1.zone) == np.minimum(z.zone, 1)).all()
+    assert t2.zone == z.zone and (t2.sensor_active(dma) == z.sensor_active(dma)).all()
+
+
+def test_step_test_ranking(setup):
+    """Zones are ranked by excess drop; the zone still supplied sits at tau."""
+    cfg, dma, zones, *_ = setup
+    z = zones[3]
+    zone = np.array(z.zone)
+    q_nom = np.array([10.0, 8.0, 6.0])
+    q = np.array([[11.0, 8.0, 6.0],     # excess 1 at closure 1
+                  [10.2, 8.0, 5.3]])    # excess 0.2 at closure 1, 0.7 at closure 2
+    s = step_test(q, q_nom, z, 2, tau=0.5)
+    assert (s[0][zone == 0] == 1).all() and (s[0][zone == 2] == 0.5).all()
+    order = [s[1][zone == k][0] for k in range(3)]
+    assert order[1] > order[2] > order[0]                     # zone 2, then supplied zone, then zone 1
+    assert (step_test(q, q_nom, z, 0, 0.5) == 0).all()
+    # tau separates leaks in isolated zones from leaks in the supplied zone
+    q_val = np.array([[11.0, 8.0, 6.0], [10.0, 8.0, 6.0]])
+    true = np.array([np.where(zone == 0)[0][0], np.where(zone == 2)[0][0]])
+    tau = fit_tau(q_val, q_nom, z, 2, true)
+    assert 0 <= tau < 1
+
+
+def test_correlation_finds_signature(setup):
+    cfg, dma, zones, *_ = setup
+    rng = np.random.default_rng(0)
+    sig_p, sig_q = rng.normal(size=(dma.n, 3, 9)), rng.normal(size=(dma.n, 3))
+    nominal = {"p": np.zeros((3, 9)), "q": np.zeros(3)}
+    active = np.ones((3, 9), bool)
+    s = correlation(sig_p[[5]], sig_q[[5]], sig_p, sig_q, nominal, active, 2, 1.0, 1.0)
+    assert s.argmax() == 5 and math.isclose(s[0, 5], 1.0)
+
+
+def test_noise(setup):
+    """Offsets are the same at every step, so step differences do not depend on them."""
+    cfg, dma, zones, *_ = setup
+    z = zones[3]
+    n, M = 4, len(dma.sensors)
+    rng = np.random.default_rng(1)
+    data = {"p_K3": np.full((n, 3, M), 30.0), "q_K3": np.full((n, 3), 10.0),
+            "zp": rng.normal(size=(n, 3, M)), "zq": rng.normal(size=(n, 3)),
+            "zo": rng.normal(size=(n, M))}
+    active = z.sensor_active(dma)
+    p1, _ = observe(data, 3, cfg, active, sigma_offset=0.0)
+    p2, _ = observe(data, 3, cfg, active, sigma_offset=0.5)
+    d = (p2 - p1)[:, :, active.all(0)]
+    assert np.allclose(d[:, 0], d[:, 1]) and np.abs(d).max() > 0.01
+    assert (p1[:, ~active] == 0).all()
+
+
+def test_step_demand(setup):
+    """Demand factors of a step change the inlet flow of that step only."""
+    cfg, dma, zones, area, _ = setup
+    sim = Simulator(area, dma, zones, cfg)
+    J = len(sim.junctions)
+    step = np.ones((J, 3))
+    _, q0, _ = sim.run(3, step=step)
+    step[:, 1] = 1.2
+    _, q1, _ = sim.run(3, step=step)
+    assert math.isclose(q1[0], q0[0], rel_tol=1e-4) and q1[1] > 1.1 * q0[1]
+    assert math.isclose(q1[2], q0[2], rel_tol=1e-4)
 
 
 def test_explicit_inlets(setup, tmp_path):

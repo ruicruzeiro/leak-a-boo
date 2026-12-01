@@ -201,10 +201,18 @@ class Zones:
         """(K, M) True while the sensor is still supplied."""
         return np.arange(self.K)[:, None] < self.isolated_at()[dma.sensor_idx][None, :]
 
+    def truncate(self, c: int) -> "Zones":
+        """The campaign stopped after its first ``c`` closures: the zones that were not
+        isolated are merged into a single last zone, which is never isolated."""
+        z = np.minimum(np.asarray(self.zone), c)
+        return Zones(c + 1, z.tolist(), self.closures[:c])
 
-def build_zones(dma: DMA, K: int, seed: int = 42) -> Zones:
+
+def build_zones(dma: DMA, K: int, seed: int = 42, max_cut: int | None = None) -> Zones:
     """Louvain communities joined into K zones, from the farthest from the inlets
-    towards them. A group is added only if every remaining node can still reach an inlet."""
+    towards them. A group is added only if every remaining node can still reach an inlet
+    and, if ``max_cut`` is given, if the zone can be isolated by closing at most
+    ``max_cut`` pipes."""
     if K == 1:
         return Zones(1, [0] * dma.n, [])
     g = dma.graph()
@@ -215,8 +223,17 @@ def build_zones(dma: DMA, K: int, seed: int = 42) -> Zones:
     group_of = {i: k for k, c in enumerate(groups) for i in c}
     free = sorted((i for i, c in enumerate(groups) if not c & inlets), key=lambda i: -far[i])
     active = set(range(dma.n))
+    edges = np.array(dma.edges)
+
+    def cut(zone):
+        """Pipes between the zone and the nodes that are still supplied (parallel pipes count)."""
+        a, b = np.isin(edges[:, 0], list(zone)), np.isin(edges[:, 1], list(zone))
+        rest = np.isin(edges, list(active - zone))
+        return int(((a & rest[:, 1]) | (b & rest[:, 0])).sum())
 
     def ok(zone):
+        if max_cut is not None and cut(zone) > max_cut:
+            return False
         rest = g.subgraph(active - zone)
         return all(set(c) & inlets for c in nx.connected_components(rest))
 
@@ -234,6 +251,9 @@ def build_zones(dma: DMA, K: int, seed: int = 42) -> Zones:
                 break
             zone |= groups[gi]
             free.remove(gi)
+        if not zone:
+            raise ValueError(f"Zone {z + 1} of {K} cannot be built"
+                             + (f" with at most {max_cut} closed pipes" if max_cut else ""))
         zones.append(zone)
         active -= zone
     zones.append(active)
