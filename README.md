@@ -1,6 +1,6 @@
 # Leak-a-Boo
 
-Code for the paper _Leak-a-Boo: Finding Leaks During Step Testing with GNNs and Hydraulic Models_.
+Code for the paper _Leak-a-Boo: Locating Leaks During Step Testing With Network Pressures_.
 
 A graph neural network (GNN) is trained on simulated step-testing campaigns to rank the junctions of a district metered area (DMA) by their probability of being the leak location. It uses the inlet flow and the sensor pressure residuals recorded after each valve closure. A single model is used after any number of closures. The GNN is compared with step testing alone (zones ranked by their excess flow drop), with a model-based correlation method and with the same GNN without pressures.
 
@@ -9,7 +9,7 @@ A graph neural network (GNN) is trained on simulated step-testing campaigns to r
 Python 3.10 or later.
 
 ```bash
-git clone https://github.com/<user>/leak-a-boo.git
+git clone https://github.com/ruicruzeiro/leak-a-boo.git
 cd leak-a-boo
 python -m venv .venv
 source .venv/bin/activate          # on Windows: .venv\Scripts\activate
@@ -52,12 +52,12 @@ All parameters are in `config/default.yaml`. `config/quick.yaml` is the same wit
 
 `train` keeps the models that already exist, so an interrupted run can be resumed. Delete `outputs/models/` to train again after changing the configuration.
 
-| Step       | What it produces                                                                     | Time (laptop, to be confirmed) |
-| ---------- | ------------------------------------------------------------------------------------ | ------------------------------ |
-| `prepare`  | DMA model, zones, nominal runs, leak signatures of the 657 junctions, splits, figure | a few minutes                  |
-| `generate` | 10 000 + 4 500 simulated campaigns, one reading per minute                           | about 1 hour                   |
-| `train`    | GNN in 3 repetitions, GNN without pressures in the first                             | a few hours on CPU             |
-| `evaluate` | results table for 0 to 4 closures, all leaks and small and large leaks               | a few minutes                  |
+| Step       | What it produces                                                                     | Time (laptop)      |
+| ---------- | ------------------------------------------------------------------------------------ | ------------------ |
+| `prepare`  | DMA model, zones, nominal runs, leak signatures of the 657 junctions, splits, figure | a few minutes      |
+| `generate` | 10 000 + 4 500 simulated campaigns, one reading per minute                           | about 1 hour       |
+| `train`    | GNN in 3 repetitions, GNN without pressures in the first                             | a few hours on CPU |
+| `evaluate` | results table for 0 to 4 closures, all leaks and small and large leaks               | a few minutes      |
 
 The noise is added when the data are read, from the stored noise-free values and random draws, so changing a noise level does not require `generate` again. Changing anything else in `step_test`, `simulation`, `uncertainty`, `leaks` or `dataset.n_*` does.
 
@@ -165,12 +165,4 @@ outputs/
 ├── data/      main.npz, real.npz (noise-free values and noise draws)
 ├── models/    gnn_K5_r*.pt, gnn_flow_only_K5_r0.pt
 └── results.md, results.json
-```
-
-## Literature search
-
-The query used in Scopus to check that no previous study combines step testing with machine learning:
-
-```
-TITLE-ABS-KEY(("step test*" OR "valve operation*" OR "valve closure*" OR "valve manipulation" OR "active leak*" OR "active fault") AND leak* AND (locali* OR isolat*) AND ("neural network*" OR "machine learning" OR "deep learning" OR graph* OR "data-driven" OR classif* OR "artificial intelligence"))
 ```
